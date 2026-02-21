@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Judge all completed but unjudged test runs.
+#
+# Usage:
+#   judge-all              # judge all unjudged runs
+#   judge-all lean-proof   # only judge runs for one skill
+#
+# Finds results directories that have both with-skill.json and without-skill.json
+# but no judge.json, and runs the judge on each.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TESTING_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RESULTS_DIR="$TESTING_ROOT/results"
+
+if [[ ! -d "$RESULTS_DIR" ]]; then
+  echo "No results directory found." >&2
+  exit 0
+fi
+
+skill_filter="${1:-}"
+
+count=0
+for with_file in "$RESULTS_DIR"/*/with-skill.json "$RESULTS_DIR"/*/*/with-skill.json "$RESULTS_DIR"/*/*/*/with-skill.json; do
+  [[ -f "$with_file" ]] || continue
+
+  dir=$(dirname "$with_file")
+  without_file="$dir/without-skill.json"
+  judge_file="$dir/judge.json"
+
+  # Skip if without-skill.json is missing
+  [[ -f "$without_file" ]] || continue
+
+  # Skip if already judged
+  [[ -f "$judge_file" ]] && continue
+
+  # Apply skill filter if given
+  if [[ -n "$skill_filter" ]]; then
+    rel_path="${dir#"$RESULTS_DIR"/}"
+    skill_name="${rel_path%%/*}"
+    [[ "$skill_name" == "$skill_filter" ]] || continue
+  fi
+
+  "$SCRIPT_DIR/judge" "$dir"
+  count=$((count + 1))
+  echo >&2
+done
+
+if [[ $count -eq 0 ]]; then
+  echo "No unjudged runs found." >&2
+else
+  echo "Judged $count run(s)." >&2
+fi

@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Run a single test prompt against a repo checkout.
+#
+# Usage:
+#   run-prompt <test.yaml> --with-skill
+#   run-prompt <test.yaml> --without-skill
+#   run-prompt <test.yaml> --without-skill --results-dir <dir>
+#
+# Clones the repo, checks out the SHA, runs claude-wrapper, and saves
+# the output to results/<skill>/<test>/<timestamp>/{with,without}-skill.json.
+#
+# Prints the results directory path to stdout (for piping to other scripts).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TESTING_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# The skills repo root is the parent of skills-testing/
+SKILLS_ROOT="$(cd "$TESTING_ROOT/.." && pwd)"
+
+# --- Dependency check ---
+
+if ! command -v yq &>/dev/null; then
+  echo "Error: yq is required. Install with: brew install yq (macOS) or apt install yq (Linux)" >&2
+  exit 1
+fi
+
+if ! command -v jq &>/dev/null; then
+  echo "Error: jq is required. Install with: brew install jq (macOS) or apt install jq (Linux)" >&2
+  exit 1
+fi
+
+# --- Argument parsing ---
+
+test_file=""
+mode=""
+results_dir=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --with-skill)
+      mode="with-skill"
+      shift
+      ;;
+    --without-skill)
+      mode="without-skill"
+      shift
+      ;;
+    --results-dir)
+      results_dir="$2"
+      shift 2
+      ;;
+    -*)
+      echo "Unknown flag: $1" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$test_file" ]]; then
+        test_file="$1"
+      else
+        echo "Unexpected argument: $1" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$test_file" ]]; then
+  echo "Usage: run-prompt <test.yaml> --with-skill|--without-skill [--results-dir <dir>]" >&2
+  exit 1
+fi
+
+if [[ -z "$mode" ]]; then
+  echo "Error: must specify --with-skill or --without-skill" >&2
+  exit 1
+fi
+
+if [[ ! -f "$test_file" ]]; then
+  echo "Error: test file not found: $test_file" >&2
+  exit 1
+fi
+
+# --- Parse test YAML ---
+
+repo=$(yq -r '.repo' "$test_file")
+sha=$(yq -r '.sha' "$test_file")
+prompt=$(yq -r '.prompt' "$test_file")
+subdirectory=$(yq -r '.subdirectory // ""' "$test_file")
+claude_flags=$(yq -r '.claude_flags // ""' "$test_file")
+timeout_secs=$(yq -r '.timeout // 600' "$test_file")
+description=$(yq -r '.description // ""' "$test_file")
+
+if [[ -z "$repo" || "$repo" == "null" ]]; then
+  echo "Error: 'repo' field is required in $test_file" >&2
+  exit 1
+fi
+
+if [[ -z "$sha" || "$sha" == "null" ]]; then
+  echo "Error: 'sha' field is required in $test_file" >&2
+  exit 1
+fi
+
+if [[ -z "$prompt" || "$prompt" == "null" ]]; then
+  echo "Error: 'prompt' field is required in $test_file" >&2
+  exit 1
+fi
+
+# --- Derive skill and test names from path ---
+
+# Expected path: skills/<skill>/tests/<test>.yaml (relative or absolute)
+# Normalize to relative path from REPO_ROOT
+rel_path="${test_file#"$SKILLS_ROOT"/}"
+skill_name=$(echo "$rel_path" | sed -n 's|^skills/\([^/]*\)/tests/.*|\1|p')
+test_name=$(basename "$test_file" .yaml)
+
+if [[ -z "$skill_name" ]]; then
+  echo "Error: cannot derive skill name from path: $test_file" >&2
+  echo "Expected: skills/<skill>/tests/<test>.yaml" >&2
+  exit 1
+fi
+
+# --- Set up results directory ---
+
+if [[ -z "$results_dir" ]]; then
+  timestamp=$(date -u +"%Y-%m-%dT%H:%M:%S")
+  results_dir="$TESTING_ROOT/results/$skill_name/$test_name/$timestamp"
+fi
+
+mkdir -p "$results_dir"
+output_file="$results_dir/$mode.json"
+
+# --- Log ---
+
+label="$skill_name / $test_name ($mode)"
+[[ -n "$description" ]] && label="$label — $description"
+
+echo "=== $label ===" >&2
+echo "  Cloning $repo @ ${sha:0:7}..." >&2
+
+# --- Clone and checkout ---
+
+tmpdir=$(mktemp -d /tmp/skill-test-XXXXX)
+# Only clean up the repo clone in the trap. The config dir is cleaned up
+# after conversation log recovery (below), so logs survive timeouts.
+trap 'rm -rf "$tmpdir"' EXIT
+
+git clone --filter=blob:none --quiet "$repo" "$tmpdir"
+(cd "$tmpdir" && git checkout --quiet "$sha")
+
+workdir="$tmpdir"
+if [[ -n "$subdirectory" ]]; then
+  workdir="$tmpdir/$subdirectory"
+  if [[ ! -d "$workdir" ]]; then
+    echo "  Error: subdirectory not found: $subdirectory" >&2
+    exit 1
+  fi
+fi
+
+# --- Set up isolated config directory ---
+# Each run gets a clean CLAUDE_CONFIG_DIR with only auth credentials symlinked.
+# This prevents user-installed plugins/skills/settings from affecting results.
+
+config_dir=$(mktemp -d /tmp/skill-test-config-XXXXX)
+if [[ -f "$HOME/.claude/.credentials.json" ]]; then
+  ln -s "$HOME/.claude/.credentials.json" "$config_dir/.credentials.json"
+fi
+# Minimal settings so claude doesn't hang on interactive prompts
+cat > "$config_dir/settings.json" << 'SETTINGS'
+{"skipDangerousModePermissionPrompt": true}
+SETTINGS
+# Create projects dir for conversation logs
+mkdir -p "$config_dir/projects"
+
+export CLAUDE_CONFIG_DIR="$config_dir"
+
+# --- Run claude-wrapper ---
+
+echo "  Running claude-wrapper ($mode, timeout: ${timeout_secs}s)..." >&2
+
+wrapper_args=(--timeout "$timeout_secs" "$prompt" --dangerously-skip-permissions)
+
+if [[ "$mode" == "with-skill" ]]; then
+  wrapper_args+=(--plugin-dir "$SKILLS_ROOT")
+fi
+
+# Append any extra flags from the test YAML
+if [[ -n "$claude_flags" ]]; then
+  # shellcheck disable=SC2206
+  wrapper_args+=($claude_flags)
+fi
+
+# claude-wrapper handles timeout internally and always outputs JSON
+# (including command, session_id, and log summary even on timeout)
+output=$(cd "$workdir" && "$SCRIPT_DIR/claude-wrapper" "${wrapper_args[@]}") || true
+echo "$output" | jq --arg wd "$workdir" '. + {workdir: $wd}' > "$output_file"
+
+# --- Copy conversation log ---
+
+session_id=$(jq -r '.session_id // empty' "$output_file" 2>/dev/null)
+if [[ -n "$session_id" ]]; then
+  cwd_slug=$(echo "$workdir" | sed 's|/|-|g')
+  for search_dir in "$config_dir" "$HOME/.claude"; do
+    conv_log="$search_dir/projects/$cwd_slug/$session_id.jsonl"
+    if [[ -f "$conv_log" ]]; then
+      cp "$conv_log" "$results_dir/$mode.jsonl"
+      break
+    fi
+  done
+fi
+
+# Clean up the config dir (after log recovery)
+rm -rf "$config_dir"
+
+# --- Report ---
+
+if jq -e '.result' "$output_file" &>/dev/null; then
+  tokens_in=$(jq -r '.usage.input_tokens // "?"' "$output_file")
+  tokens_out=$(jq -r '.usage.output_tokens // "?"' "$output_file")
+  skills=$(jq -r '.skills // [] | join(", ")' "$output_file")
+  echo "  Done. tokens: ${tokens_in}/${tokens_out}  skills: [${skills}]" >&2
+elif jq -e '.error' "$output_file" &>/dev/null; then
+  echo "  Error: $(jq -r '.error' "$output_file")" >&2
+fi
+
+# Print the results directory to stdout (for piping)
+echo "$results_dir"

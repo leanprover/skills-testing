@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Summarize test results from the results/ directory.
+#
+# Usage:
+#   summary                # all results
+#   summary lean-proof     # one skill only
+#   summary --latest       # only the most recent run per test
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TESTING_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RESULTS_DIR="$TESTING_ROOT/results"
+
+if [[ ! -d "$RESULTS_DIR" ]]; then
+  echo "No results directory found."
+  exit 0
+fi
+
+skill_filter=""
+latest_only=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --latest) latest_only=true ;;
+    -*) echo "Unknown flag: $arg" >&2; exit 1 ;;
+    *) skill_filter="$arg" ;;
+  esac
+done
+
+# Collect all judged results
+declare -A latest_by_test  # test_key -> timestamp_dir (for --latest mode)
+results=()
+
+for judge_file in "$RESULTS_DIR"/*/*/*/judge.json; do
+  [[ -f "$judge_file" ]] || continue
+
+  dir=$(dirname "$judge_file")
+  rel_path="${dir#"$RESULTS_DIR"/}"
+
+  # Parse: skill/test/timestamp
+  skill=$(echo "$rel_path" | cut -d/ -f1)
+  test=$(echo "$rel_path" | cut -d/ -f2)
+  timestamp=$(echo "$rel_path" | cut -d/ -f3)
+
+  # Apply skill filter
+  if [[ -n "$skill_filter" ]] && [[ "$skill" != "$skill_filter" ]]; then
+    continue
+  fi
+
+  test_key="$skill/$test"
+
+  if $latest_only; then
+    existing="${latest_by_test[$test_key]:-}"
+    if [[ -z "$existing" ]] || [[ "$timestamp" > "$existing" ]]; then
+      latest_by_test[$test_key]="$timestamp"
+    fi
+  fi
+
+  results+=("$dir")
+done
+
+if [[ ${#results[@]} -eq 0 ]]; then
+  echo "No judged results found."
+  exit 0
+fi
+
+# Print header
+printf "%-20s %-25s %-20s %s\n" "SKILL" "TEST" "STATUS" "TIMESTAMP"
+printf "%-20s %-25s %-20s %s\n" "-----" "----" "------" "---------"
+
+satisfactory=0
+not_needed=0
+needs_improvement=0
+not_activated=0
+errors=0
+
+for dir in "${results[@]}"; do
+  rel_path="${dir#"$RESULTS_DIR"/}"
+  skill=$(echo "$rel_path" | cut -d/ -f1)
+  test=$(echo "$rel_path" | cut -d/ -f2)
+  timestamp=$(echo "$rel_path" | cut -d/ -f3)
+
+  # In --latest mode, skip non-latest entries
+  if $latest_only; then
+    test_key="$skill/$test"
+    [[ "$timestamp" == "${latest_by_test[$test_key]}" ]] || continue
+  fi
+
+  judge_file="$dir/judge.json"
+  status=$(jq -r '.skill_status // "unknown"' "$judge_file" 2>/dev/null)
+
+  case "$status" in
+    satisfactory) satisfactory=$((satisfactory + 1)) ;;
+    not_needed) not_needed=$((not_needed + 1)) ;;
+    needs_improvement) needs_improvement=$((needs_improvement + 1)) ;;
+    skill_not_activated) not_activated=$((not_activated + 1)) ;;
+    *) errors=$((errors + 1)) ;;
+  esac
+
+  printf "%-20s %-25s %-20s %s\n" "$skill" "$test" "$status" "$timestamp"
+
+  # Show reasoning for non-satisfactory results
+  if [[ "$status" != "satisfactory" ]]; then
+    reasoning=$(jq -r '.reasoning // empty' "$judge_file" 2>/dev/null)
+    [[ -n "$reasoning" ]] && echo "  ^ $reasoning"
+    if [[ "$status" == "needs_improvement" ]]; then
+      suggestions=$(jq -r '.improvement_suggestions // empty' "$judge_file" 2>/dev/null)
+      [[ -n "$suggestions" ]] && echo "  ^ Suggestion: $suggestions"
+    fi
+  fi
+done
+
+total=$((satisfactory + not_needed + needs_improvement + not_activated + errors))
+echo
+echo "Total: $total"
+[[ $satisfactory -gt 0 ]]      && echo "  satisfactory:         $satisfactory" || true
+[[ $not_needed -gt 0 ]]        && echo "  not_needed:           $not_needed" || true
+[[ $needs_improvement -gt 0 ]] && echo "  needs_improvement:    $needs_improvement" || true
+[[ $not_activated -gt 0 ]]     && echo "  skill_not_activated:  $not_activated" || true
+[[ $errors -gt 0 ]]            && echo "  errors:               $errors" || true

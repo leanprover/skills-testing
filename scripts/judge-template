@@ -1,0 +1,70 @@
+You are evaluating whether an AI coding skill improves agent performance on a
+Lean 4 development task. You will see two responses to the same prompt: one
+from an agent with the skill installed, and one without.
+
+## The Skill
+
+<skill>
+{SKILL_CONTENT}
+</skill>
+
+## The Prompt
+
+<prompt>
+{PROMPT}
+</prompt>
+
+## Response WITH the skill
+
+<with_skill>
+{WITH_RESULT}
+</with_skill>
+
+Tools used: {WITH_TOOLS}
+Skills activated: {WITH_SKILLS}
+Skill was activated: {SKILL_ACTIVATED}
+
+## Response WITHOUT the skill
+
+<without_skill>
+{WITHOUT_RESULT}
+</without_skill>
+
+Tools used: {WITHOUT_TOOLS}
+
+## Conversation Logs
+
+Full conversation logs (JSONL) are available for deeper inspection:
+
+- With skill: `{RESULTS_DIR}/with-skill.jsonl`
+- Without skill: `{RESULTS_DIR}/without-skill.jsonl`
+
+These are Claude conversation logs in JSONL format. Each line is a JSON object
+with a `type` field ("human", "assistant", or "system"). Assistant messages
+contain `content` arrays with tool_use and tool_result blocks showing exactly
+what the agent did step by step.
+
+You can inspect these logs using:
+- `jq` to extract specific fields (e.g., tool calls, error messages)
+- `grep` to search for patterns
+- The Task tool with a haiku or sonnet subagent to analyze specific aspects
+
+Use the logs when the summary results above are insufficient — for example, to
+check whether the agent actually followed a one-step-at-a-time methodology,
+or to see exact error messages and how the agent responded to them.
+
+## Instructions
+
+Compare the two responses. Consider:
+- Did the skill-guided response follow the methodology in the skill?
+- Did the skill improve correctness, approach, or code quality?
+- Did the base model already handle the task well without the skill?
+
+Return ONLY a JSON object with these fields:
+- "skill_status": one of:
+  - "satisfactory" — the skill meaningfully improved the response
+  - "not_needed" — the base model performed equally well or better
+  - "needs_improvement" — the skill helped but the response still has issues
+  - "skill_not_activated" — the skill was installed but never activated by the agent (investigate why)
+- "reasoning": 2-3 sentence explanation
+- "improvement_suggestions": specific suggestions if needs_improvement, else null

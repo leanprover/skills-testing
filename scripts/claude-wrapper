@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Wrapper around `claude -p` that returns JSON with output, session ID, and log summary.
+# Usage: claude-wrapper [--timeout 600] "your prompt here" [extra claude flags...]
+
+set -euo pipefail
+
+# --- Parse wrapper-specific flags ---
+
+timeout_secs=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --timeout)
+      timeout_secs="$2"
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: claude-wrapper [--timeout N] \"prompt\" [--allowedTools ...] [other claude flags...]" >&2
+  exit 1
+fi
+
+prompt="$1"
+shift
+
+claude_args=("-p" "$prompt" "--output-format" "json" "$@")
+cmd_line=$(printf "'%s' " "claude" "${claude_args[@]}")
+
+# --- Log environment for debugging ---
+
+echo "  cwd: $(pwd)" >&2
+echo "  CLAUDE_CONFIG_DIR: ${CLAUDE_CONFIG_DIR:-<unset>}" >&2
+echo "  config contents: $(ls -a "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" 2>/dev/null | grep -v '^\.\.$\|^\.$' | tr '\n' ' ')" >&2
+echo "  command: $cmd_line" >&2
+
+# --- Run claude ---
+
+timeout_prefix=()
+if [[ -n "$timeout_secs" ]]; then
+  timeout_prefix=(timeout "${timeout_secs}s")
+fi
+
+# Capture stderr to a temp file so we can include it in error output
+stderr_file=$(mktemp /tmp/claude-wrapper-stderr-XXXXX)
+
+exit_code=0
+if output=$(ANTHROPIC_API_KEY= "${timeout_prefix[@]}" claude "${claude_args[@]}" </dev/null 2>"$stderr_file"); then
+  result=$(echo "$output" | jq -r '.result // empty')
+  session_id=$(echo "$output" | jq -r '.session_id // empty')
+else
+  exit_code=$?
+  result=""
+  session_id=""
+  stderr_content=$(cat "$stderr_file" 2>/dev/null | head -50)
+  # Show stderr for debugging
+  if [[ -n "$stderr_content" ]]; then
+    echo "  claude stderr:" >&2
+    echo "$stderr_content" | sed 's/^/    /' >&2
+  fi
+  if [[ $exit_code -eq 124 ]]; then
+    json=$(jq -n --arg err "Timed out after ${timeout_secs}s" --arg command "$cmd_line" --arg stderr "$stderr_content" \
+      '{error: $err, command: $command, stderr: $stderr}')
+  else
+    json=$(jq -n --arg err "claude exited with code $exit_code" --arg command "$cmd_line" --arg stderr "$stderr_content" \
+      '{error: $err, command: $command, stderr: $stderr}')
+  fi
+fi
+rm -f "$stderr_file"
+
+# --- Build JSON ---
+
+if [[ -z "${json:-}" ]]; then
+  json=$(jq -n --arg result "$result" --arg session_id "$session_id" --arg command "$cmd_line" \
+    '{result: $result, session_id: $session_id, command: $command}')
+fi
+
+# --- Find conversation log ---
+
+claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+cwd_slug=$(pwd | sed 's|/|-|g')
+log=""
+
+# Try by session_id first
+if [[ -n "$session_id" ]]; then
+  for search_dir in "$claude_dir" "$HOME/.claude"; do
+    candidate="$search_dir/projects/$cwd_slug/$session_id.jsonl"
+    if [[ -f "$candidate" ]]; then
+      log="$candidate"
+      break
+    fi
+  done
+fi
+
+# Fallback: find most recent JSONL (covers timeout case where session_id is unknown)
+if [[ -z "$log" ]]; then
+  for search_dir in "$claude_dir" "$HOME/.claude"; do
+    proj_dir="$search_dir/projects/$cwd_slug"
+    if [[ -d "$proj_dir" ]]; then
+      newest=$(find "$proj_dir" -name '*.jsonl' -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+      if [[ -n "$newest" ]]; then
+        log="$newest"
+        session_id=$(basename "$newest" .jsonl)
+        json=$(echo "$json" | jq --arg sid "$session_id" '. + {session_id: $sid}')
+        break
+      fi
+    fi
+  done
+fi
+
+if [[ -z "$log" || ! -f "$log" ]]; then
+  echo "$json"
+  exit 0
+fi
+
+# --- Extract log summary ---
+
+# Extract tools used
+tools=$(jq -r 'select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name' "$log" 2>/dev/null | sort -u | jq -R . | jq -s . 2>/dev/null) || true
+[[ -z "$tools" ]] && tools="[]"
+
+# Extract skills activated
+skills=$(jq -r 'select(.type == "assistant") | .message.content[]? | select(.type == "tool_use" and .name == "Skill") | .input.skill' "$log" 2>/dev/null | sort -u | jq -R . | jq -s . 2>/dev/null) || true
+[[ -z "$skills" ]] && skills="[]"
+
+# Extract token usage from all assistant messages
+usage=$(jq -s '
+  [.[] | select(.type == "assistant") | .message.usage | select(.)] |
+  {
+    input_tokens: (map(.input_tokens // 0) | add),
+    output_tokens: (map(.output_tokens // 0) | add),
+    cache_read_input_tokens: (map(.cache_read_input_tokens // 0) | add),
+    cache_creation_input_tokens: (map(.cache_creation_input_tokens // 0) | add)
+  }' "$log" 2>/dev/null) || true
+[[ -z "$usage" ]] && usage="{}"
+
+json=$(echo "$json" | jq \
+  --argjson tools "$tools" \
+  --argjson skills "$skills" \
+  --argjson usage "$usage" \
+  '. + {tools: $tools, skills: $skills, usage: $usage}')
+
+echo "$json"

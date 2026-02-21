@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Run all tests for a single skill.
+#
+# Usage:
+#   run-skill-tests <skill-name>
+#   run-skill-tests lean-proof
+#
+# For each test YAML in skills/<skill>/tests/, runs the prompt twice
+# (with and without skill) using run-prompt.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILLS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: run-skill-tests <skill-name>" >&2
+  exit 1
+fi
+
+skill="$1"
+tests_dir="$SKILLS_ROOT/skills/$skill/tests"
+
+if [[ ! -d "$tests_dir" ]]; then
+  echo "Error: no tests directory found at $tests_dir" >&2
+  exit 1
+fi
+
+test_files=("$tests_dir"/*.yaml)
+if [[ ! -f "${test_files[0]}" ]]; then
+  echo "No test files found in $tests_dir" >&2
+  exit 0
+fi
+
+echo "Running ${#test_files[@]} test(s) for skill: $skill" >&2
+echo >&2
+
+dirs=()
+for test_file in "${test_files[@]}"; do
+  test_name=$(basename "$test_file" .yaml)
+  echo "--- $skill / $test_name ---" >&2
+
+  # Run with skill, capture the results directory
+  dir=$("$SCRIPT_DIR/run-prompt" "$test_file" --with-skill)
+
+  # Run without skill into the same results directory
+  "$SCRIPT_DIR/run-prompt" "$test_file" --without-skill --results-dir "$dir" > /dev/null
+
+  dirs+=("$dir")
+  echo >&2
+done
+
+echo "=== $skill: ${#test_files[@]} test(s) completed ===" >&2
+echo "Results:" >&2
+for dir in "${dirs[@]}"; do
+  echo "  $dir" >&2
+done
+
+# Print dirs to stdout (one per line) for piping to judge
+printf '%s\n' "${dirs[@]}"

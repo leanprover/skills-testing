@@ -1,0 +1,16 @@
+{
+  "result": "The current time is **3:33 AM UTC** on Saturday, February 21, 2026.",
+  "session_id": "733cb013-1d80-4d2d-80f3-63cdf855fced",
+  "command": "'claude' '-p' 'Find the current time of day.' '--output-format' 'json' '--dangerously-skip-permissions' '--plugin-dir' '/home/kim/skills' ",
+  "tools": [
+    "Bash"
+  ],
+  "skills": [],
+  "usage": {
+    "input_tokens": 4,
+    "output_tokens": 28,
+    "cache_read_input_tokens": 35397,
+    "cache_creation_input_tokens": 4338
+  },
+  "workdir": "/tmp/skill-test-2takZ"
+}

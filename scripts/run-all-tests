@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run all tests for all skills.
+#
+# Usage:
+#   run-all-tests
+#
+# Finds every skill that has a tests/ directory and runs run-skill-tests for each.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILLS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+skills=()
+for tests_dir in "$SKILLS_ROOT"/skills/*/tests; do
+  if [[ -d "$tests_dir" ]]; then
+    skill=$(basename "$(dirname "$tests_dir")")
+    skills+=("$skill")
+  fi
+done
+
+if [[ ${#skills[@]} -eq 0 ]]; then
+  echo "No skills with tests/ directories found." >&2
+  exit 0
+fi
+
+echo "Found ${#skills[@]} skill(s) with tests: ${skills[*]}" >&2
+echo >&2
+
+all_dirs=()
+for skill in "${skills[@]}"; do
+  while IFS= read -r dir; do
+    all_dirs+=("$dir")
+  done < <("$SCRIPT_DIR/run-skill-tests" "$skill")
+done
+
+echo >&2
+echo "=== All tests completed: ${#all_dirs[@]} test(s) across ${#skills[@]} skill(s) ===" >&2
+
+printf '%s\n' "${all_dirs[@]}"

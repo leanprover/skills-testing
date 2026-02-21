@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Judge a completed test run by comparing with-skill and without-skill results.
+#
+# Usage:
+#   judge <results-dir>
+#   judge results/lean-proof/simple-induction/2026-02-21T10:30:00
+#
+# Requires both with-skill.json and without-skill.json in the directory.
+# Reads the skill's SKILL.md and uses judge-template to build the evaluation prompt.
+# Saves the verdict to judge.json in the same directory.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TESTING_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SKILLS_ROOT="$(cd "$TESTING_ROOT/.." && pwd)"
+TEMPLATE="$SCRIPT_DIR/judge-template"
+
+# --- Dependency check ---
+
+if ! command -v yq &>/dev/null; then
+  echo "Error: yq is required. Install with: brew install yq (macOS) or apt install yq (Linux)" >&2
+  exit 1
+fi
+
+if ! command -v jq &>/dev/null; then
+  echo "Error: jq is required. Install with: brew install jq (macOS) or apt install jq (Linux)" >&2
+  exit 1
+fi
+
+# --- Argument parsing ---
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: judge <results-dir>" >&2
+  exit 1
+fi
+
+results_dir="$1"
+
+if [[ ! -d "$results_dir" ]]; then
+  echo "Error: directory not found: $results_dir" >&2
+  exit 1
+fi
+
+with_file="$results_dir/with-skill.json"
+without_file="$results_dir/without-skill.json"
+
+if [[ ! -f "$with_file" ]]; then
+  echo "Error: missing $with_file" >&2
+  exit 1
+fi
+
+if [[ ! -f "$without_file" ]]; then
+  echo "Error: missing $without_file" >&2
+  exit 1
+fi
+
+if [[ ! -f "$TEMPLATE" ]]; then
+  echo "Error: judge-template not found at $TEMPLATE" >&2
+  exit 1
+fi
+
+# --- Derive skill name from results path ---
+# Expected: results/<skill>/<test>/<timestamp>/
+rel_path="${results_dir#"$TESTING_ROOT"/}"
+skill_name=$(echo "$rel_path" | sed -n 's|^results/\([^/]*\)/.*|\1|p')
+
+if [[ -z "$skill_name" ]]; then
+  echo "Error: cannot derive skill name from path: $results_dir" >&2
+  exit 1
+fi
+
+skill_file="$SKILLS_ROOT/skills/$skill_name/SKILL.md"
+if [[ ! -f "$skill_file" ]]; then
+  echo "Error: SKILL.md not found: $skill_file" >&2
+  exit 1
+fi
+
+test_name=$(echo "$rel_path" | sed -n 's|^results/[^/]*/\([^/]*\)/.*|\1|p')
+
+# --- Check for errors in results ---
+
+with_error=$(jq -r '.error // empty' "$with_file" 2>/dev/null)
+without_error=$(jq -r '.error // empty' "$without_file" 2>/dev/null)
+
+if [[ -n "$with_error" || -n "$without_error" ]]; then
+  echo "  Skipping judge — run(s) had errors:" >&2
+  [[ -n "$with_error" ]] && echo "    with-skill: $with_error" >&2
+  [[ -n "$without_error" ]] && echo "    without-skill: $without_error" >&2
+  jq -n --arg with_err "$with_error" --arg without_err "$without_error" \
+    '{skill_status: "error", reasoning: "One or both runs failed", with_skill_error: $with_err, without_skill_error: $without_err, improvement_suggestions: null}' \
+    > "$results_dir/judge.json"
+  echo "$results_dir"
+  exit 0
+fi
+
+# --- Check skill activation ---
+
+skill_activated=$(jq -r --arg skill "$skill_name" '.skills // [] | map(select(. == $skill)) | length > 0' "$with_file")
+if [[ "$skill_activated" != "true" ]]; then
+  echo "  Note: Skill '$skill_name' was NOT activated in the with-skill run" >&2
+fi
+
+# --- Extract fields ---
+
+skill_content=$(cat "$skill_file")
+with_result=$(jq -r '.result // "ERROR: no result"' "$with_file")
+without_result=$(jq -r '.result // "ERROR: no result"' "$without_file")
+with_tools=$(jq -r '.tools // [] | join(", ")' "$with_file")
+without_tools=$(jq -r '.tools // [] | join(", ")' "$without_file")
+with_skills=$(jq -r '.skills // [] | join(", ")' "$with_file")
+
+# Reconstruct the prompt from the test YAML
+test_yaml="$SKILLS_ROOT/skills/$skill_name/tests/$test_name.yaml"
+
+if [[ -f "$test_yaml" ]]; then
+  prompt=$(yq -r '.prompt' "$test_yaml")
+else
+  echo "Warning: test YAML not found at $test_yaml, using placeholder" >&2
+  prompt="(test YAML not found)"
+fi
+
+# --- Build judge prompt from template ---
+
+# Resolve results_dir to absolute path for the judge
+abs_results_dir=$(cd "$results_dir" && pwd)
+
+judge_prompt=$(cat "$TEMPLATE")
+judge_prompt="${judge_prompt//\{SKILL_CONTENT\}/$skill_content}"
+judge_prompt="${judge_prompt//\{PROMPT\}/$prompt}"
+judge_prompt="${judge_prompt//\{WITH_RESULT\}/$with_result}"
+judge_prompt="${judge_prompt//\{WITHOUT_RESULT\}/$without_result}"
+judge_prompt="${judge_prompt//\{WITH_TOOLS\}/$with_tools}"
+judge_prompt="${judge_prompt//\{WITHOUT_TOOLS\}/$without_tools}"
+judge_prompt="${judge_prompt//\{WITH_SKILLS\}/$with_skills}"
+judge_prompt="${judge_prompt//\{SKILL_ACTIVATED\}/$skill_activated}"
+judge_prompt="${judge_prompt//\{RESULTS_DIR\}/$abs_results_dir}"
+
+# Write prompt to temp file to avoid command-line length limits
+prompt_file=$(mktemp /tmp/judge-prompt-XXXXX)
+trap 'rm -f "$prompt_file"' EXIT
+echo "$judge_prompt" > "$prompt_file"
+
+# --- Run judge ---
+
+echo "  Judging $skill_name / $test_name..." >&2
+
+judge_schema='{"type":"object","properties":{"skill_status":{"type":"string","enum":["satisfactory","not_needed","needs_improvement","skill_not_activated"]},"reasoning":{"type":"string"},"improvement_suggestions":{"type":["string","null"]}},"required":["skill_status","reasoning","improvement_suggestions"]}'
+
+judge_output=$(ANTHROPIC_API_KEY= timeout 120s claude -p "$(cat "$prompt_file")" \
+  --output-format json \
+  --model sonnet \
+  --dangerously-skip-permissions \
+  --json-schema "$judge_schema" \
+  </dev/null)
+
+if [[ -z "$judge_output" ]]; then
+  echo "  Error: claude returned no output at all" >&2
+  jq -n '{skill_status: "error", reasoning: "Claude returned no output", improvement_suggestions: null}' > "$results_dir/judge.json"
+  echo "$results_dir"
+  exit 1
+fi
+
+# --json-schema puts the result in .structured_output, not .result
+judge_result=$(echo "$judge_output" | jq '.structured_output // empty')
+
+if [[ -z "$judge_result" || "$judge_result" == "null" ]]; then
+  echo "  Error: judge produced no structured_output. Raw output:" >&2
+  echo "$judge_output" | head -20 >&2
+  jq -n '{skill_status: "error", reasoning: "Judge produced no structured_output", improvement_suggestions: null}' > "$results_dir/judge.json"
+  echo "$results_dir"
+  exit 1
+fi
+
+echo "$judge_result" | jq . > "$results_dir/judge.json"
+
+# --- Report ---
+
+status=$(jq -r '.skill_status' "$results_dir/judge.json")
+reasoning=$(jq -r '.reasoning' "$results_dir/judge.json")
+echo "  Status: $status" >&2
+echo "  $reasoning" >&2
+
+if [[ "$status" == "needs_improvement" ]]; then
+  suggestions=$(jq -r '.improvement_suggestions // "none"' "$results_dir/judge.json")
+  echo "  Suggestions: $suggestions" >&2
+fi
+
+echo "$results_dir"
