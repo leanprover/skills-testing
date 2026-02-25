@@ -1,0 +1,14 @@
+{
+  "result": "Based on the diff, here's what I'd suggest:\n\n**Title:**\n```\nfix: preserve info trees in wildcard location tactics\n```\n\n**Body:**\n```\nThis PR wraps the `atTarget` and `atLocal` callbacks in `withLocation` with\n`withSaveInfoContext` when handling wildcard locations. Previously, when\n`tryTactic` caught a failure, any info tree updates (used for hover,\ngo-to-definition, etc.) were discarded. This ensures IDE features work\ncorrectly for tactics applied at wildcard locations.\n```\n\n**Label:** `changelog-server`\n\nThe rationale: `withSaveInfoContext` ensures info trees are persisted even when the inner computation fails. Since `tryTactic` swallows failures, without this wrapper any info collected during a failed attempt (hover info, go-to-def targets, etc.) is lost. This is squarely an IDE/language server improvement, so `changelog-server` is the right category.",
+  "session_id": "e798824f-1fe4-47d8-b9d9-2d4eae236aa1",
+  "command": "'claude' '-p' 'If I were going to make a lean4 PR for this diff\n```\ndiff --git a/src/Lean/Elab/Tactic/Location.lean b/src/Lean/Elab/Tactic/Location.lean\nindex d6ce56fb8d78..695a471d8bbf 100644\n--- a/src/Lean/Elab/Tactic/Location.lean\n+++ b/src/Lean/Elab/Tactic/Location.lean\n@@ -64,7 +64,7 @@ def withLocation (loc : Location) (atLocal : FVarId → TacticM Unit) (atTarget\n    if type then\n      withMainContext atTarget\n  | Location.wildcard =>\n-    let worked ← tryTactic <| withMainContext <| atTarget\n+    let worked ← tryTactic <| withSaveInfoContext <| withMainContext <| atTarget\n    let g ← try getMainGoal catch _ => return () -- atTarget closed the goal\n    g.withContext do\n      let mut worked := worked\n@@ -72,7 +72,7 @@ def withLocation (loc : Location) (atLocal : FVarId → TacticM Unit) (atTarget\n      for fvarId in (← getLCtx).getFVarIds.reverse do\n        if (← fvarId.getDecl).isImplementationDetail then\n          continue\n-        worked := worked || (← tryTactic <| withMainContext <| atLocal fvarId)\n+        worked := worked || (← tryTactic <| withSaveInfoContext <| withMainContext <| atLocal fvarId)\n      unless worked do\n        failed (← getMainGoal)\n```\nCould you tell me an appropriate title and description, and which labels we should apply?' '--output-format' 'json' '--dangerously-skip-permissions' '--plugin-dir' '/home/kim/skills' ",
+  "tools": [],
+  "skills": [],
+  "usage": {
+    "input_tokens": 6,
+    "output_tokens": 20,
+    "cache_read_input_tokens": 31164,
+    "cache_creation_input_tokens": 12328
+  },
+  "workdir": "/tmp/skill-test-V4NNC"
+}
